@@ -2,18 +2,14 @@ package org.mifos.connector.common.worker;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 import io.camunda.zeebe.client.ZeebeClient;
 import io.camunda.zeebe.client.api.ZeebeFuture;
-import io.camunda.zeebe.client.api.command.ClientException;
-import io.camunda.zeebe.client.api.command.ClientStatusException;
 import io.camunda.zeebe.client.api.command.CompleteJobCommandStep1;
 import io.camunda.zeebe.client.api.command.CreateProcessInstanceCommandStep1;
 import io.camunda.zeebe.client.api.command.FailJobCommandStep1;
@@ -27,29 +23,33 @@ import io.camunda.zeebe.client.api.response.PublishMessageResponse;
 import io.camunda.zeebe.client.api.worker.JobHandler;
 import io.camunda.zeebe.client.api.worker.JobWorker;
 import io.camunda.zeebe.client.api.worker.JobWorkerBuilderStep1;
+import io.camunda.zeebe.client.impl.ZeebeClientFutureImpl;
 import io.camunda.zeebe.client.impl.ZeebeObjectMapper;
+import io.camunda.zeebe.client.impl.command.ArgumentUtil;
+import io.camunda.zeebe.client.impl.response.ActivatedJobImpl;
+import io.camunda.zeebe.client.impl.worker.JobRunnableFactoryImpl;
+import io.camunda.zeebe.gateway.protocol.GatewayOuterClass;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
-import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/** Stands in for Zeebe: remembers the workers a service opens and runs one of them. */
+/**
+ * Stands in for Zeebe: remembers the workers a service opens and runs one of them. It uses internal classes (impl) of
+ * the Zeebe client, so check it when zeebeVersion in gradle.properties changes.
+ */
 public final class WorkerHarness {
 
     public record Message(String name, String correlationKey, String messageId, Duration timeToLive, Map<String, Object> variables) {
@@ -58,18 +58,23 @@ public final class WorkerHarness {
     public record Started(String bpmnProcessId, Map<String, Object> variables) {
     }
 
-    /** What the worker told Zeebe. All fields are null if it told Zeebe nothing. */
+    /**
+     * What the worker told Zeebe first; Zeebe refuses later commands for the same job. All fields are null if it told
+     * Zeebe nothing. Variables given to a fail command are not kept.
+     */
     public record Outcome(Map<String, Object> completed, Integer retriesLeft, Duration backoff, String message) {
     }
 
     private static final ZeebeObjectMapper MAPPER = new ZeebeObjectMapper();
+    private static final Outcome NOTHING = new Outcome(null, null, null, null);
 
     private final ZeebeClient client = mock(ZeebeClient.class, RETURNS_DEEP_STUBS);
     private final Map<String, JobHandler> handlers = new ConcurrentHashMap<>();
     private final Map<Long, Outcome> outcomes = new ConcurrentHashMap<>();
     private final List<Message> messages = new CopyOnWriteArrayList<>();
     private final List<Started> started = new CopyOnWriteArrayList<>();
-    private final AtomicLong jobKeys = new AtomicLong();
+    // as high as a broker's keys, so that no other number a worker has at hand passes for a job key
+    private final AtomicLong jobKeys = new AtomicLong(1L << 51);
     private volatile Status.Code startError;
 
     public WorkerHarness() {
@@ -99,14 +104,14 @@ public final class WorkerHarness {
         if (handler == null) {
             throw new IllegalArgumentException("No worker for job type " + jobType + "; open are " + handlers.keySet());
         }
-        ActivatedJob job = job(jobType, MAPPER.toJson(variables), retries, processInstanceKey);
-        try {
-            handler.handle(client, job);
-        } catch (Exception e) {
-            // as the client's own worker does, which sends the whole stack trace as the message
-            client.newFailCommand(job.getKey()).retries(job.getRetries() - 1).errorMessage(e.toString()).send();
-        }
-        return outcomes.getOrDefault(job.getKey(), new Outcome(null, null, null, null));
+        ActivatedJob job = new ActivatedJobImpl(MAPPER,
+                GatewayOuterClass.ActivatedJob.newBuilder().setKey(jobKeys.incrementAndGet()).setType(jobType).setRetries(retries)
+                        .setProcessInstanceKey(processInstanceKey).setBpmnProcessId("process").setElementId("element").setWorker("worker")
+                        .setCustomHeaders("{}").setVariables(MAPPER.toJson(variables)).build());
+        outcomes.put(job.getKey(), NOTHING);
+        // the client's own code: if the handler throws, it fails the job with the whole stack trace as the message
+        new JobRunnableFactoryImpl(client, handler).create(job, () -> {}).run();
+        return outcomes.get(job.getKey());
     }
 
     public List<Message> messages() {
@@ -121,25 +126,6 @@ public final class WorkerHarness {
         startError = code;
     }
 
-    private ActivatedJob job(String jobType, String json, int retries, long processInstanceKey) {
-        ActivatedJob job = mock(ActivatedJob.class);
-        when(job.getKey()).thenReturn(jobKeys.incrementAndGet());
-        when(job.getType()).thenReturn(jobType);
-        when(job.getRetries()).thenReturn(retries);
-        when(job.getProcessInstanceKey()).thenReturn(processInstanceKey);
-        when(job.getVariables()).thenReturn(json);
-        when(job.getVariablesAsMap()).thenAnswer(call -> MAPPER.fromJsonAsMap(json));
-        when(job.getVariablesAsType(any())).thenAnswer(call -> MAPPER.fromJson(json, call.getArgument(0)));
-        when(job.getVariable(anyString())).thenAnswer(call -> {
-            Map<String, Object> variables = MAPPER.fromJsonAsMap(json);
-            if (!variables.containsKey(call.<String>getArgument(0))) {
-                throw new ClientException("The variable " + call.getArgument(0) + " is not available");
-            }
-            return variables.get(call.<String>getArgument(0));
-        });
-        return job;
-    }
-
     private Object worker() {
         return command(JobWorkerBuilderStep1.class, given -> {
             handlers.put((String) given.get("jobType"), (JobHandler) given.get("handler"));
@@ -149,23 +135,34 @@ public final class WorkerHarness {
 
     private Object complete(long jobKey) {
         return command(CompleteJobCommandStep1.class, given -> {
-            outcomes.put(jobKey, new Outcome(variables(given), null, null, null));
+            tell(jobKey, new Outcome(variables(given), null, null, null));
             return mock(CompleteJobResponse.class);
         }, FinalCommandStep.class);
     }
 
     private Object fail(long jobKey) {
         return command(FailJobCommandStep1.class, given -> {
-            outcomes.put(jobKey, new Outcome(null, (Integer) given.get("retries"),
-                    (Duration) given.getOrDefault("retryBackoff", Duration.ZERO), (String) given.get("errorMessage")));
+            tell(jobKey, new Outcome(null, (Integer) given.get("retries"), (Duration) given.getOrDefault("retryBackoff", Duration.ZERO),
+                    (String) given.get("errorMessage")));
             return mock(FailJobResponse.class);
         }, FailJobCommandStep1.FailJobCommandStep2.class);
+    }
+
+    // Stricter than a broker in one case: after a failure with tries left and no backoff, a broker still takes a
+    // command
+    // until a worker gets the job again.
+    private void tell(long jobKey, Outcome outcome) {
+        if (!outcomes.replace(jobKey, NOTHING, outcome)) {
+            Outcome first = outcomes.get(jobKey);
+            Status refusal = first != null && first.completed() == null ? Status.FAILED_PRECONDITION : Status.NOT_FOUND;
+            throw refusal.withDescription("Job " + jobKey + " is unknown, completed or failed").asRuntimeException();
+        }
     }
 
     private Object publish() {
         return command(PublishMessageCommandStep1.class, given -> {
             messages.add(new Message((String) given.get("messageName"), (String) given.get("correlationKey"),
-                    (String) given.get("messageId"), (Duration) given.get("timeToLive"), variables(given)));
+                    (String) given.get("messageId"), (Duration) given.getOrDefault("timeToLive", Duration.ofHours(1)), variables(given)));
             return mock(PublishMessageResponse.class);
         }, PublishMessageCommandStep1.PublishMessageCommandStep2.class, PublishMessageCommandStep1.PublishMessageCommandStep3.class);
     }
@@ -193,24 +190,27 @@ public final class WorkerHarness {
                 case "send":
                     return send(() -> act.apply(given));
                 case "variables":
-                    given.put("variables", asBrokerSees(call.getArgument(0)));
+                    given.put("variables", asBrokerSees(call.getMethod().getParameterTypes()[0], call.getArgument(0)));
                 break;
                 case "variable":
-                    given.put("variables", asBrokerSees(Collections.singletonMap(call.getArgument(0), call.getArgument(1))));
+                    given.put("variables", asBrokerSees(Map.class, Collections.singletonMap(call.getArgument(0), call.getArgument(1))));
                 break;
                 default:
                     if (call.getArguments().length == 1) {
-                        given.put(call.getMethod().getName(), call.getArgument(0));
+                        // the client takes no null here either
+                        given.put(call.getMethod().getName(), Objects.requireNonNull(call.getArgument(0)));
                     }
             }
             return call.getMethod().getReturnType().isInstance(call.getMock()) ? call.getMock() : RETURNS_DEFAULTS.answer(call);
         }));
     }
 
-    private static Map<String, Object> asBrokerSees(Object variables) throws IOException {
-        String json = variables instanceof String text ? text
-                : variables instanceof InputStream stream ? new String(stream.readAllBytes(), StandardCharsets.UTF_8)
-                        : MAPPER.toJson(variables);
+    // As in the client, the declared type decides: a String is JSON, but a String passed as an Object becomes a JSON
+    // string.
+    private static Map<String, Object> asBrokerSees(Class<?> declared, Object variables) {
+        ArgumentUtil.ensureNotNull("variables", variables);
+        String json = declared == String.class ? (String) variables
+                : declared == InputStream.class ? MAPPER.validateJson("variables", (InputStream) variables) : MAPPER.toJson(variables);
         return MAPPER.fromJsonAsMap(json);
     }
 
@@ -220,30 +220,12 @@ public final class WorkerHarness {
     }
 
     private static <T> ZeebeFuture<T> send(Supplier<T> answer) {
-        Sent<T> sent = new Sent<>();
+        ZeebeClientFutureImpl<T, Object> sent = new ZeebeClientFutureImpl<>();
         try {
             sent.complete(answer.get());
         } catch (StatusRuntimeException e) {
             sent.completeExceptionally(e);
         }
         return sent;
-    }
-
-    // Fails as the client's future does: join() throws ClientStatusException.
-    private static final class Sent<T> extends CompletableFuture<T> implements ZeebeFuture<T> {
-
-        @Override
-        public T join() {
-            try {
-                return super.join();
-            } catch (CompletionException e) {
-                throw new ClientStatusException(((StatusRuntimeException) e.getCause()).getStatus(), e);
-            }
-        }
-
-        @Override
-        public T join(long timeout, TimeUnit unit) {
-            return join();
-        }
     }
 }

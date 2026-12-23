@@ -8,6 +8,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.ok;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.github.tomakehurst.wiremock.http.Fault;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
@@ -18,13 +19,17 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
+import org.apache.hc.core5.http.ConnectionRequestTimeoutException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
@@ -67,6 +72,38 @@ class RestClientsTest {
         assertThatThrownBy(() -> impatient.post().uri(url("/pay")).body("1").retrieve().toBodilessEntity())
                 .isInstanceOf(ResourceAccessException.class).hasMessageContaining("Read timed out");
         SERVER.verify(1, anyRequestedFor(anyUrl()));
+    }
+
+    @Test
+    void aServerThatStaysSilentInTheTlsHandshakeTimesOut() throws Exception {
+        // the listening socket takes the connection, and nobody ever answers it
+        try (ServerSocket silent = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            RestClient impatient = RestClients.builder(SSLContext.getDefault(), true, Duration.ofMillis(500), Duration.ofSeconds(30))
+                    .build();
+
+            assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> assertThatThrownBy(
+                            () -> impatient.get().uri("https://127.0.0.1:" + silent.getLocalPort() + "/").retrieve().toBodilessEntity())
+                            .isInstanceOf(ResourceAccessException.class));
+        }
+    }
+
+    @Test
+    void aCallDoesNotWaitLongForAFreeConnection() throws Exception {
+        SERVER.stubFor(any(anyUrl()).willReturn(ok("hello")));
+        RestClient impatient = RestClients.builder(SSLContext.getDefault(), true, Duration.ofSeconds(5), Duration.ofMillis(500)).build();
+
+        // one server gets 20 connections, and an answer that nobody closes keeps its connection
+        List<ClientHttpResponse> open = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            open.add(impatient.get().uri(url("/pay")).exchange((request, response) -> response, false));
+        }
+        // so without a limit the 21st call waits these 3 s and then succeeds
+        CompletableFuture.delayedExecutor(3, TimeUnit.SECONDS).execute(() -> open.forEach(ClientHttpResponse::close));
+
+        assertThatThrownBy(() -> impatient.get().uri(url("/pay")).retrieve().body(String.class)).isInstanceOf(ResourceAccessException.class)
+                .hasRootCauseInstanceOf(ConnectionRequestTimeoutException.class);
+        SERVER.verify(20, anyRequestedFor(anyUrl()));
     }
 
     @Test
