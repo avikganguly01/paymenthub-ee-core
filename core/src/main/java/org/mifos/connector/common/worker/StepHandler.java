@@ -1,6 +1,7 @@
 package org.mifos.connector.common.worker;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import io.camunda.zeebe.client.api.command.CompleteJobCommandStep1;
 import io.camunda.zeebe.client.api.response.ActivatedJob;
 import io.camunda.zeebe.client.api.worker.JobClient;
 import io.camunda.zeebe.client.api.worker.JobHandler;
@@ -46,10 +47,13 @@ public final class StepHandler implements JobHandler {
 
     @Override
     public void handle(JobClient client, ActivatedJob job) {
-        Map<String, Object> result;
+        CompleteJobCommandStep1 complete;
         try {
-            result = run(job);
-        } catch (Exception failure) {
+            Map<String, Object> result = run(job);
+            // setting the variables writes them to JSON, so a value that can't be written fails here
+            complete = client.newCompleteCommand(job).variables(result);
+        } catch (Throwable failure) {
+            // Throwable: the Zeebe client catches only Exception, so after an Error the job would repeat forever
             report(job, failure);
             boolean stop = failure instanceof CannotRetryException || failure instanceof TransactionFailedException && ifFailed == null;
             // a task with retries="0" still runs once, so the count can't go below zero
@@ -59,27 +63,21 @@ public final class StepHandler implements JobHandler {
             return;
         }
         // outside the try: if this fails after the money moved, the transaction must not be reported as failed
-        client.newCompleteCommand(job).variables(result).send().join();
+        complete.send().join();
     }
 
     /** The variables to complete the job with: the step's, or those of the failure branch. */
     private Map<String, Object> run(ActivatedJob job) throws Exception {
         try {
             return step.run(job.getVariablesAsMap());
-        } catch (CannotRetryException failure) {
-            throw failure;
-        } catch (TransactionFailedException refusal) {
-            if (ifFailed == null) {
-                throw refusal;
-            }
-            report(job, refusal);
-            return failed(job, refusal.variables());
-        } catch (Exception failure) {
-            if (movesMoney || ifFailed == null || job.getRetries() > 1) {
+        } catch (Throwable failure) {
+            boolean refused = failure instanceof TransactionFailedException;
+            if (ifFailed == null || failure instanceof CannotRetryException || !refused && (movesMoney || job.getRetries() > 1)) {
                 throw failure;
             }
             report(job, failure);
-            return failed(job, Map.of("errorInformation", describe(failure)));
+            return failed(job, failure instanceof TransactionFailedException refusal ? refusal.variables()
+                    : Map.of("errorInformation", describe(failure)));
         }
     }
 
@@ -91,14 +89,19 @@ public final class StepHandler implements JobHandler {
         return result;
     }
 
-    private static void report(ActivatedJob job, Exception failure) {
+    private static void report(ActivatedJob job, Throwable failure) {
         log.warn("Job {} of type {} in process instance {} failed: {}", job.getKey(), job.getType(), job.getProcessInstanceKey(),
                 describe(failure));
         log.debug("Job {} failed", job.getKey(), failure);
     }
 
-    /** The text for the incident and the log. An HTTP or JSON exception's own message can name a customer. */
-    static String describe(Exception failure) {
+    /**
+     * The text for the incident and the log. Any exception's message can name a customer, so only the messages of the
+     * exceptions we throw on purpose are used: CannotRetryException, TransactionFailedException and
+     * IllegalStateException. A step that wants its own text in the incident throws IllegalStateException with a message
+     * that names no customer.
+     */
+    static String describe(Throwable failure) {
         if (failure instanceof RestClientResponseException response) {
             return "HTTP " + response.getStatusCode().value();
         }
@@ -108,6 +111,8 @@ public final class StepHandler implements JobHandler {
         if (failure instanceof JsonProcessingException) {
             return "Unreadable JSON";
         }
-        return Objects.requireNonNullElse(failure.getMessage(), failure.getClass().getSimpleName());
+        boolean ours = failure instanceof CannotRetryException || failure instanceof TransactionFailedException
+                || failure instanceof IllegalStateException;
+        return ours && failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName();
     }
 }
