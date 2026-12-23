@@ -1,10 +1,12 @@
 package org.mifos.connector.common.camel;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
 
 @Component
+@ConditionalOnClass(name = "org.apache.camel.CamelContext")
 @ConditionalOnExpression("${security.jws.enable:false}")
 public class JWSRoute extends ErrorHandlerRouteBuilder {
 

@@ -1,9 +1,11 @@
 package org.mifos.connector.common.camel;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
 
 @Component
+@ConditionalOnClass(name = "org.apache.camel.CamelContext")
 @ConditionalOnExpression("${rest.authorization.enabled:false}")
 public class AuthRouteBuilder extends ErrorHandlerRouteBuilder {
 
