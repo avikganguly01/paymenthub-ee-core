@@ -12,11 +12,13 @@ import org.mifos.connector.common.util.Constant;
 import org.mifos.connector.common.zeebe.ZeebeVariables;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
 
 @Component
 @Slf4j
+@ConditionalOnClass(name = "org.apache.camel.CamelContext")
 @ConditionalOnExpression("${security.jws.enable:false}")
 public class JWSProcessor implements Processor {
 
