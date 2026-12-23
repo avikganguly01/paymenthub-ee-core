@@ -6,7 +6,7 @@ Accepted, 2026-12-24
 
 ## Context
 
-Five Payment Hub services use Apache Camel: channel, ams-mifosx, mm-gsma, bulk-processor and zeebe-ops (in data-pipeline).
+This change covers five services that use Apache Camel: channel, ams-mifosx, mm-gsma, bulk-processor and zeebe-ops (in data-pipeline).
 Developers who work on them do not know Camel. Most routes are straight-line code: set a value, call a URL, check the
 status, complete the job.
 

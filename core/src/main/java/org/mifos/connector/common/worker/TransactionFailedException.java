@@ -27,6 +27,6 @@ public class TransactionFailedException extends RuntimeException {
 
     /** errorCode and errorInformation (when set), then the extras. */
     public Map<String, Object> variables() {
-        return new LinkedHashMap<>(variables);
+        return variables;
     }
 }

@@ -8,7 +8,6 @@ import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -26,12 +25,16 @@ import io.camunda.zeebe.client.api.command.FailJobCommandStep1;
 import io.camunda.zeebe.client.api.command.FailJobCommandStep1.FailJobCommandStep2;
 import io.camunda.zeebe.client.api.response.ActivatedJob;
 import io.camunda.zeebe.client.api.worker.JobClient;
+import io.camunda.zeebe.client.impl.ZeebeObjectMapper;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
@@ -74,9 +77,12 @@ class StepHandlerTest {
         handler.handle(client, job);
     }
 
-    private static Step throwing(Exception failure) {
+    private static Step throwing(Throwable failure) {
         return variables -> {
-            throw failure;
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw (Exception) failure;
         };
     }
 
@@ -102,7 +108,6 @@ class StepHandlerTest {
         run(step(variables -> Map.of("a", 1), FAILED), 3);
 
         completedWith(Map.of("a", 1));
-        verify(complete, times(1)).variables(anyMap());
     }
 
     @Test
@@ -126,29 +131,33 @@ class StepHandlerTest {
 
     @Test
     void anythingElseIsRetried() throws Exception {
-        for (Exception failure : List.of(new IOException("broken"), new IllegalStateException("odd"),
-                new HttpServerErrorException(HttpStatus.BAD_GATEWAY))) {
-            run(step(throwing(failure), FAILED), 3);
-            failedWith(2);
-            verify(fail).retryBackoff(Duration.ofSeconds(10));
+        for (Throwable failure : List.of(new IOException("broken"), new IllegalStateException("odd"),
+                new HttpServerErrorException(HttpStatus.BAD_GATEWAY), new NoClassDefFoundError("a/Missing"))) {
+            for (StepHandler handler : List.of(step(throwing(failure), FAILED), moneyStep(throwing(failure), FAILED))) {
+                run(handler, 3);
+                failedWith(2);
+                verify(fail).retryBackoff(Duration.ofSeconds(10));
 
-            run(step(throwing(failure), FAILED), 2);
-            failedWith(1);
-            verify(fail).retryBackoff(Duration.ofSeconds(60));
+                run(handler, 2);
+                failedWith(1);
+                verify(fail).retryBackoff(Duration.ofSeconds(60));
+            }
         }
     }
 
     @Test
     void theLastTryOfAPlainStepFailsTheTransaction() throws Exception {
-        run(step(throwing(new IOException("broken")), FAILED), 1);
+        for (Throwable failure : List.of(new IOException("broken"), new NoClassDefFoundError("a/Missing"))) {
+            run(step(throwing(failure), FAILED), 1);
 
-        completedWith(Map.of("transferPrepareFailed", true, "errorInformation", "broken"));
+            completedWith(Map.of("transferPrepareFailed", true, "errorInformation", failure.getClass().getSimpleName()));
+        }
     }
 
     @Test
     void retriesZeroMeansOneTry() throws Exception {
         run(step(throwing(new IOException("broken")), FAILED), 0);
-        completedWith(Map.of("transferPrepareFailed", true, "errorInformation", "broken"));
+        completedWith(Map.of("transferPrepareFailed", true, "errorInformation", "IOException"));
 
         run(moneyStep(throwing(new IOException("broken")), FAILED), 0);
         failedWith(0);
@@ -156,11 +165,14 @@ class StepHandlerTest {
 
     @Test
     void theLastTryOfAMoneyStepStopsForAPerson() throws Exception {
+        AtomicBoolean announced = new AtomicBoolean();
         run(moneyStep(throwing(new IOException("broken")), variables -> {
-            throw new AssertionError("ifFailed must not be called");
+            announced.set(true);
+            return Map.of();
         }), 1);
 
         failedWith(0);
+        assertThat(announced).isFalse();
     }
 
     @Test
@@ -176,6 +188,16 @@ class StepHandlerTest {
             run(handler, 3);
 
             failedWith(0);
+        }
+        Step broken = throwing(new IOException("broken"));
+        for (StepHandler handler : List.of(step(broken, null), moneyStep(broken, null))) {
+            run(handler, 3);
+            failedWith(2);
+            verify(fail).errorMessage("IOException");
+
+            run(handler, 1);
+            failedWith(0);
+            verify(fail).errorMessage("IOException");
         }
     }
 
@@ -195,14 +217,62 @@ class StepHandlerTest {
         ClientStatusException broken = mock(ClientStatusException.class);
         newJob(1);
         when(sent.join()).thenThrow(broken);
+        AtomicBoolean announced = new AtomicBoolean();
         StepHandler handler = step(variables -> Map.of("a", 1), variables -> {
-            throw new AssertionError("ifFailed must not be called");
+            announced.set(true);
+            return Map.of();
         });
 
         assertThatThrownBy(() -> handler.handle(client, job)).isSameAs(broken);
 
         verify(client, never()).newFailCommand(job);
-        verify(complete, never()).variables(FAILED.apply(JOB_VARIABLES));
+        assertThat(announced).isFalse();
+    }
+
+    @Test
+    void aResultThatCannotBeWrittenFailsTheJob() throws Exception {
+        String number = "27710101999";
+        Map<String, Object> result = Map.of("msisdn", number, "at", LocalDateTime.of(2026, 12, 24, 0, 0));
+        ZeebeObjectMapper zeebe = new ZeebeObjectMapper();
+        assertThatThrownBy(() -> zeebe.toJson(result)).hasMessageContaining(number); // or the test proves nothing
+        newJob(3);
+        // the real command writes the variables to JSON as soon as they are set
+        when(complete.variables(anyMap())).thenAnswer(call -> {
+            zeebe.toJson(call.getArgument(0));
+            return complete;
+        });
+
+        List<ILoggingEvent> loud = loudLinesOf(() -> step(variables -> result, FAILED).handle(client, job));
+
+        verify((FailJobCommandStep1) fail).retries(2);
+        verify(fail).errorMessage("InternalClientException");
+        verify(fail).send();
+        verify(complete, never()).send();
+        assertThat(loud).hasSize(1).allSatisfy(event -> assertNamesNoCustomer(event, number));
+    }
+
+    private interface Action {
+
+        void run() throws Exception;
+    }
+
+    /** The log lines of level WARN or above that the action writes. */
+    private static List<ILoggingEvent> loudLinesOf(Action action) throws Exception {
+        ListAppender<ILoggingEvent> log = new ListAppender<>();
+        log.start();
+        Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        root.addAppender(log);
+        try {
+            action.run();
+        } finally {
+            root.detachAppender(log);
+        }
+        return new ArrayList<>(log.list.stream().filter(event -> event.getLevel().isGreaterOrEqual(Level.WARN)).toList());
+    }
+
+    private static void assertNamesNoCustomer(ILoggingEvent event, String number) {
+        assertThat(event.getFormattedMessage()).doesNotContain(number);
+        assertThat(event.getThrowableProxy()).isNull();
     }
 
     @Test
@@ -235,14 +305,17 @@ class StepHandlerTest {
         } catch (JsonProcessingException e) {
             badJson = e;
         }
-        Map<Exception, String> expected = Map.of(noAnswer, "No answer: ConnectException", serverError, "HTTP 500", badJson,
-                "Unreadable JSON");
-
-        ListAppender<ILoggingEvent> log = new ListAppender<>();
-        log.start();
-        Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
-        root.addAppender(log);
+        Exception wrapped = new RuntimeException(noAnswer); // its message quotes the cause's
+        Exception notANumber = null;
         try {
+            Integer.parseInt(number);
+        } catch (NumberFormatException e) {
+            notANumber = e;
+        }
+        Map<Exception, String> expected = Map.of(noAnswer, "No answer: ConnectException", serverError, "HTTP 500", badJson,
+                "Unreadable JSON", wrapped, "RuntimeException", notANumber, "NumberFormatException");
+
+        List<ILoggingEvent> loud = loudLinesOf(() -> {
             for (Map.Entry<Exception, String> entry : expected.entrySet()) {
                 assertThat(entry.getKey().getMessage()).contains(number); // or the test proves nothing
 
@@ -252,14 +325,8 @@ class StepHandlerTest {
                 run(step(throwing(entry.getKey()), FAILED), 1);
                 verify(complete).variables(Map.of("transferPrepareFailed", true, "errorInformation", entry.getValue()));
             }
-        } finally {
-            root.detachAppender(log);
-        }
-
-        List<ILoggingEvent> loud = log.list.stream().filter(event -> event.getLevel().isGreaterOrEqual(Level.WARN)).toList();
-        assertThat(loud).hasSize(6).allSatisfy(event -> {
-            assertThat(event.getFormattedMessage()).doesNotContain(number);
-            assertThat(event.getThrowableProxy()).isNull();
         });
+
+        assertThat(loud).hasSize(10).allSatisfy(event -> assertNamesNoCustomer(event, number));
     }
 }

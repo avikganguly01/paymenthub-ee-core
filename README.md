@@ -116,13 +116,14 @@ A workflow step is a plain Java method: it returns the variables the workflow co
 | --- | --- | --- |
 | It worked | nothing | The job completes with the returned variables. |
 | Network error, timeout, 5xx, 409 "still being processed", an answer we don't recognise, or a bug | any other exception | Zeebe runs the step again: 3 tries in all, 10 seconds and then 60 seconds apart. |
-| The other side clearly said no, such as insufficient balance, unknown account or invalid amount | `TransactionFailedException` | No retry. The job completes with the step's failure variable, for example `transferPrepareFailed = true`, plus `errorCode` and `errorInformation`. |
+| The other side clearly said no, such as insufficient balance, unknown account or invalid amount | `TransactionFailedException` | No retry. The job completes with the step's failure variable, for example `transferPrepareFailed = true`, plus `errorCode` and `errorInformation`. The workflow takes the failure branch it already has. A workflow that waits for a message instead gets that message. |
 | Trying again can never help: a missing variable or setting | `CannotRetryException` | Stops for a person at once (a Zeebe incident). |
 | All tries used up, and the step moves no money | | The transaction fails, through the same failure variable. |
 | All tries used up on a money step, without a clear answer | | Stops for a person. The transaction isn't marked failed, because the money may have moved. |
 
 Register a money step with `moneyStep` and any other step with `step`. The second argument returns the variables for the
-failure branch. Pass `null` if the workflow has none; then every failure ends with a person.
+failure branch; for a workflow that waits for a message instead, it may publish that message. Pass `null` if the workflow
+has neither. Ordinary failures are then still retried first, and every failure ends with a person.
 
 ```java
 zeebeClient.newWorker().jobType("block-funds")
@@ -130,7 +131,10 @@ zeebeClient.newWorker().jobType("block-funds")
         .name("block-funds").maxJobsActive(workerMaxJobs).open();
 ```
 
-Exception messages end up in incidents and logs. Never put a phone or account number in one.
+Incidents and logs show the message of a `CannotRetryException`, a `TransactionFailedException` or an
+`IllegalStateException`. For any other exception they show only its class name, or a short text for HTTP and JSON errors,
+because such a message can name a customer. A step that wants its own text in the incident throws `IllegalStateException`
+with a message that names no customer.
 
 To change the number of tries, set `retries` on the task in the BPMN.
 
