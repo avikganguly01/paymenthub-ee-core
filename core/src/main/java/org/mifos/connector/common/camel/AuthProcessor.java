@@ -13,11 +13,13 @@ import org.apache.camel.Processor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
 @Component
+@ConditionalOnClass(name = "org.apache.camel.CamelContext")
 @ConditionalOnExpression("${rest.authorization.enabled:false}")
 public class AuthProcessor implements Processor {
 
