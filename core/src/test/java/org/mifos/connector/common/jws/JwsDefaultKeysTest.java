@@ -19,9 +19,9 @@ import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.io.ClassPathResource;
 
 /**
- * PHEE-544: the built-in default certificate and private key in application-jws.yaml. Each ended with a stray
- * {@code "} inside the placeholder default. The services decode them with commons-codec, which skips it, so nothing
- * failed at runtime; a strict base64 decoder rejected them.
+ * PHEE-544: the built-in default certificate and private key in application-jws.yaml. Each ended with a stray {@code "}
+ * inside the placeholder default. The services decode them with commons-codec, which skips it, so nothing failed at
+ * runtime; a strict base64 decoder rejected them.
  */
 class JwsDefaultKeysTest {
 
