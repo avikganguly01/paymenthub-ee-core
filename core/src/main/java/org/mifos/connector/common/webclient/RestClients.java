@@ -5,6 +5,7 @@ import java.time.Duration;
 import javax.net.ssl.SSLContext;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.config.TlsConfig;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
@@ -18,8 +19,13 @@ import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 /**
- * HTTP clients with a 5 s connect timeout and a 30 s read timeout. They never resend, follow a redirect or keep a
- * cookie. A service that uses them adds org.apache.httpcomponents.client5:httpclient5 to its dependencies.
+ * HTTP clients that never resend, follow a redirect or keep a cookie. The time limits are 5 s to connect, 5 s of
+ * silence in the TLS handshake, 30 s to wait for a free connection in the pool, and 30 s of silence while reading the
+ * answer. Without them a call can outlast its Zeebe job, and a second worker then sends the same payment. The call as a
+ * whole has no limit: an answer that keeps trickling in is read to its end.
+ *
+ * Each builder opens a connection pool of its own that nothing closes, so build one client per service and reuse it. A
+ * service that uses them adds org.apache.httpcomponents.client5:httpclient5 to its dependencies.
  */
 public final class RestClients {
 
@@ -39,6 +45,7 @@ public final class RestClients {
         var connections = PoolingHttpClientConnectionManagerBuilder.create().setTlsSocketStrategy(tlsStrategy)
                 // the pool sizes that Camel uses; HttpClient's own are 5 and 25
                 .setMaxConnPerRoute(20).setMaxConnTotal(200)
+                .setDefaultTlsConfig(TlsConfig.custom().setHandshakeTimeout(Timeout.of(connectTimeout)).build())
                 .setDefaultConnectionConfig(
                         ConnectionConfig.custom().setConnectTimeout(Timeout.of(connectTimeout)).setSocketTimeout(Timeout.of(readTimeout))
                                 // nothing is sent again, so look before each reuse whether the server has closed the
@@ -46,7 +53,8 @@ public final class RestClients {
                                 .setValidateAfterInactivity(TimeValue.ZERO_MILLISECONDS).build())
                 .build();
         var client = HttpClients.custom().setConnectionManager(connections)
-                .setDefaultRequestConfig(RequestConfig.custom().setResponseTimeout(Timeout.of(readTimeout)).build())
+                .setDefaultRequestConfig(RequestConfig.custom().setConnectionRequestTimeout(Timeout.of(readTimeout))
+                        .setResponseTimeout(Timeout.of(readTimeout)).build())
                 .disableAutomaticRetries().disableRedirectHandling().disableCookieManagement().build();
         return RestClient.builder().requestFactory(new HttpComponentsClientHttpRequestFactory(client));
     }
