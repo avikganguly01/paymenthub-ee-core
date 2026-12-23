@@ -5,6 +5,7 @@
 
 plugins {
     id 'java'
+    id 'java-test-fixtures'
     id 'eclipse'
     id 'maven-publish'
     id 'checkstyle'
@@ -71,6 +72,17 @@ dependencies {
 
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'jakarta.servlet:jakarta.servlet-api'
+
+    // For RestClients. compileOnly, so that it does not reach the services that do not ask for it:
+    // Spring would pick another HTTP client there. A service that uses RestClients adds it itself.
+    compileOnly 'org.apache.httpcomponents.client5:httpclient5'
+    testImplementation 'org.apache.httpcomponents.client5:httpclient5'
+    testImplementation "org.wiremock:wiremock-standalone:${wiremockVersion}"
+
+    // WorkerHarness, which the services' tests use.
+    testFixturesApi platform(project(':bom'))
+    testFixturesApi 'io.camunda:zeebe-client-java'
+    testFixturesImplementation 'org.mockito:mockito-core'
 
     checkstyle 'com.puppycrawl.tools:checkstyle:10.21.0'
     checkstyle 'com.github.sevntu-checkstyle:sevntu-checks:1.44.1'
@@ -172,6 +184,17 @@ configure(this) {
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+// Gradle names the test fixtures after the project (core). A service asks for them by the published
+// name, testFixtures('org.mifos:paymenthub-ee-core:...'), so they answer to that name too.
+[
+    'testFixturesApiElements',
+    'testFixturesRuntimeElements'
+].each {
+    configurations.named(it) {
+        outgoing.capability("${group}:${coreArtifact}-test-fixtures:${version}")
     }
 }
 
