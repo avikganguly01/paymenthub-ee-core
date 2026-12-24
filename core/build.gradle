@@ -203,6 +203,11 @@ publishing {
         mavenJava(MavenPublication) {
             from(components.java)
             artifactId = coreArtifact
+            // The test fixtures use core, which a POM can only show as core depending on itself.
+            pom.withXml {
+                def dependencies = asNode().dependencies[0]
+                dependencies.dependency.findAll { it.artifactId.text() == coreArtifact }.each { dependencies.remove(it) }
+            }
         }
     }
     repositories {
