@@ -98,7 +98,7 @@ public final class StepHandler implements JobHandler {
     /**
      * The text for the incident and the log. Any exception's message can name a customer, so only the messages of the
      * exceptions we throw on purpose are used: CannotRetryException, TransactionFailedException and TryAgainException.
-     * A step that wants its own text in the incident throws one of these, with a message that names no customer.
+     * Their messages must name no customer.
      */
     static String describe(Throwable failure) {
         if (failure instanceof RestClientResponseException response) {

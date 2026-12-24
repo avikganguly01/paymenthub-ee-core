@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -103,10 +104,12 @@ class StepHandlerTest {
 
     @Test
     void anythingElseIsRetried() {
-        Map<Throwable, String> expected = Map.of(new IOException("broken"), "IOException", new IllegalStateException("odd"),
-                "IllegalStateException", new TryAgainException("T1 is still being processed"), "T1 is still being processed",
-                new HttpServerErrorException(HttpStatus.BAD_GATEWAY), "HTTP 502", new NoClassDefFoundError("a/Missing"),
-                "NoClassDefFoundError");
+        Map<Throwable, String> expected = new HashMap<>();
+        expected.put(new IOException("broken"), "IOException");
+        expected.put(new IllegalStateException("odd"), "IllegalStateException");
+        expected.put(new TryAgainException("T1 is still being processed"), "T1 is still being processed");
+        expected.put(new HttpServerErrorException(HttpStatus.BAD_GATEWAY), "HTTP 502");
+        expected.put(new NoClassDefFoundError("a/Missing"), "NoClassDefFoundError");
 
         expected.forEach((failure, text) -> {
             for (StepHandler handler : List.of(step(throwing(failure), FAILED), moneyStep(throwing(failure), FAILED))) {
@@ -266,8 +269,12 @@ class StepHandlerTest {
         } catch (NumberFormatException e) {
             notANumber = e;
         }
-        Map<Exception, String> expected = Map.of(noAnswer, "No answer: ConnectException", serverError, "HTTP 500", badJson,
-                "Unreadable JSON", wrapped, "RuntimeException", notANumber, "NumberFormatException");
+        Map<Exception, String> expected = new HashMap<>();
+        expected.put(noAnswer, "No answer: ConnectException");
+        expected.put(serverError, "HTTP 500");
+        expected.put(badJson, "Unreadable JSON");
+        expected.put(wrapped, "RuntimeException");
+        expected.put(notANumber, "NumberFormatException");
 
         List<ILoggingEvent> loud = loudLinesOf(() -> expected.forEach((failure, text) -> {
             assertThat(run(moneyStep(throwing(failure), FAILED), 1)).isEqualTo(failed(0, 10, text));

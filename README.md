@@ -137,7 +137,7 @@ took the money. So a money step looks up its first request before it throws `Tra
 Incidents and logs show the message of a `CannotRetryException` or a `TryAgainException`, and the `errorCode` of a
 `TransactionFailedException`. None of these may name a customer. For any other exception they show only its class name, or
 a short text for HTTP and JSON errors, because its message can name a customer. A step that wants to be tried again and
-show its own text throws `TryAgainException`.
+show its own text throws `TryAgainException`. At debug level the log has the whole exception, customer data included.
 
 To change the number of tries, set `retries` on the task in the BPMN.
 
