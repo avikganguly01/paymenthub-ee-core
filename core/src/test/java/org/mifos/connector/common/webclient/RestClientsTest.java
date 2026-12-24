@@ -28,11 +28,11 @@ import javax.net.ssl.SSLContext;
 import org.apache.hc.core5.http.ConnectionRequestTimeoutException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 class RestClientsTest {
 
@@ -108,13 +108,12 @@ class RestClientsTest {
 
     @Test
     void aRedirectIsNotFollowed() {
-        for (int status : new int[] { 302, 307 }) {
+        for (int status : new int[] { 302, 307, 304 }) {
             SERVER.resetAll();
             SERVER.stubFor(any(anyUrl()).willReturn(aResponse().withStatus(status).withHeader("Location", url("/elsewhere"))));
 
-            ResponseEntity<Void> answer = client.post().uri(url("/callback")).body("1").retrieve().toBodilessEntity();
-
-            assertThat(answer.getStatusCode().value()).isEqualTo(status);
+            assertThatThrownBy(() -> client.post().uri(url("/callback")).body("1").retrieve().toBodilessEntity()).isInstanceOfSatisfying(
+                    RestClientResponseException.class, e -> assertThat(e.getStatusCode().value()).isEqualTo(status));
             SERVER.verify(1, anyRequestedFor(anyUrl()));
         }
     }
