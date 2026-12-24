@@ -43,6 +43,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -69,13 +70,15 @@ public final class WorkerHarness {
     private static final Outcome NOTHING = new Outcome(null, null, null, null);
 
     private final ZeebeClient client = mock(ZeebeClient.class, RETURNS_DEEP_STUBS);
-    private final Map<String, JobHandler> handlers = new ConcurrentHashMap<>();
+    // what each open worker was given, by job type
+    private final Map<String, Map<String, Object>> workers = new ConcurrentHashMap<>();
     private final Map<Long, Outcome> outcomes = new ConcurrentHashMap<>();
     private final List<Message> messages = new CopyOnWriteArrayList<>();
     private final List<Started> started = new CopyOnWriteArrayList<>();
     // as high as a broker's keys, so that no other number a worker has at hand passes for a job key
     private final AtomicLong jobKeys = new AtomicLong(1L << 51);
-    private volatile Status.Code startError;
+    private final AtomicReference<Status.Code> startError = new AtomicReference<>();
+    private final AtomicReference<Status.Code> messageError = new AtomicReference<>();
 
     public WorkerHarness() {
         doAnswer(call -> worker()).when(client).newWorker();
@@ -92,7 +95,19 @@ public final class WorkerHarness {
     }
 
     public Set<String> jobTypes() {
-        return Set.copyOf(handlers.keySet());
+        return Set.copyOf(workers.keySet());
+    }
+
+    /** Null if the worker was opened without it. */
+    public Integer maxJobsActive(String jobType) {
+        return (Integer) opened(jobType).get("maxJobsActive");
+    }
+
+    /** The job time: how long a job belongs to this worker. Null if the worker was opened without it. */
+    public Duration timeout(String jobType) {
+        Object timeout = opened(jobType).get("timeout");
+        // the client also takes milliseconds
+        return timeout instanceof Long millis ? Duration.ofMillis(millis) : (Duration) timeout;
     }
 
     public Outcome run(String jobType, Map<String, Object> variables) {
@@ -100,10 +115,7 @@ public final class WorkerHarness {
     }
 
     public Outcome run(String jobType, Map<String, Object> variables, int retries, long processInstanceKey) {
-        JobHandler handler = handlers.get(jobType);
-        if (handler == null) {
-            throw new IllegalArgumentException("No worker for job type " + jobType + "; open are " + handlers.keySet());
-        }
+        JobHandler handler = (JobHandler) opened(jobType).get("handler");
         ActivatedJob job = new ActivatedJobImpl(MAPPER,
                 GatewayOuterClass.ActivatedJob.newBuilder().setKey(jobKeys.incrementAndGet()).setType(jobType).setRetries(retries)
                         .setProcessInstanceKey(processInstanceKey).setBpmnProcessId("process").setElementId("element").setWorker("worker")
@@ -122,13 +134,36 @@ public final class WorkerHarness {
         return new ArrayList<>(started);
     }
 
+    /** The next process start is refused with this code. */
     public void failStarts(Status.Code code) {
-        startError = code;
+        startError.set(code);
+    }
+
+    /** The next message is refused with this code. */
+    public void failMessages(Status.Code code) {
+        messageError.set(code);
+    }
+
+    /** Forgets all jobs, messages, started workflows and planned failures. The workers stay open. */
+    public void clear() {
+        outcomes.clear();
+        messages.clear();
+        started.clear();
+        startError.set(null);
+        messageError.set(null);
+    }
+
+    private Map<String, Object> opened(String jobType) {
+        Map<String, Object> given = workers.get(jobType);
+        if (given == null) {
+            throw new IllegalArgumentException("No worker for job type " + jobType + "; open are " + workers.keySet());
+        }
+        return given;
     }
 
     private Object worker() {
         return command(JobWorkerBuilderStep1.class, given -> {
-            handlers.put((String) given.get("jobType"), (JobHandler) given.get("handler"));
+            workers.put((String) given.get("jobType"), given);
             return mock(JobWorker.class);
         }, JobWorkerBuilderStep1.JobWorkerBuilderStep2.class, JobWorkerBuilderStep1.JobWorkerBuilderStep3.class);
     }
@@ -148,9 +183,8 @@ public final class WorkerHarness {
         }, FailJobCommandStep1.FailJobCommandStep2.class);
     }
 
-    // Stricter than a broker in one case: after a failure with tries left and no backoff, a broker still takes a
-    // command
-    // until a worker gets the job again.
+    // Stricter than a broker in one case: after a failure with tries left and no backoff,
+    // a broker still takes a command until a worker gets the job again.
     private void tell(long jobKey, Outcome outcome) {
         if (!outcomes.replace(jobKey, NOTHING, outcome)) {
             Outcome first = outcomes.get(jobKey);
@@ -161,6 +195,7 @@ public final class WorkerHarness {
 
     private Object publish() {
         return command(PublishMessageCommandStep1.class, given -> {
+            refuseIfPlanned(messageError);
             messages.add(new Message((String) given.get("messageName"), (String) given.get("correlationKey"),
                     (String) given.get("messageId"), (Duration) given.getOrDefault("timeToLive", Duration.ofHours(1)), variables(given)));
             return mock(PublishMessageResponse.class);
@@ -169,15 +204,18 @@ public final class WorkerHarness {
 
     private Object createInstance() {
         return command(CreateProcessInstanceCommandStep1.class, given -> {
-            Status.Code error = startError;
-            if (error != null) {
-                startError = null;
-                throw Status.fromCode(error).asRuntimeException();
-            }
+            refuseIfPlanned(startError);
             started.add(new Started((String) given.get("bpmnProcessId"), variables(given)));
             return mock(ProcessInstanceEvent.class);
         }, CreateProcessInstanceCommandStep1.CreateProcessInstanceCommandStep2.class,
                 CreateProcessInstanceCommandStep1.CreateProcessInstanceCommandStep3.class);
+    }
+
+    private static void refuseIfPlanned(AtomicReference<Status.Code> planned) {
+        Status.Code code = planned.getAndSet(null);
+        if (code != null) {
+            throw Status.fromCode(code).asRuntimeException();
+        }
     }
 
     // One mock stands for all the steps of a command. It notes what each step is given; send() or open() acts on it.
@@ -197,7 +235,7 @@ public final class WorkerHarness {
                 break;
                 default:
                     if (call.getArguments().length == 1) {
-                        // the client takes no null here either
+                        // stricter than the client, which accepts null for a few of these, such as name
                         given.put(call.getMethod().getName(), Objects.requireNonNull(call.getArgument(0)));
                     }
             }
@@ -205,8 +243,8 @@ public final class WorkerHarness {
         }));
     }
 
-    // As in the client, the declared type decides: a String is JSON, but a String passed as an Object becomes a JSON
-    // string.
+    // As in the client, the declared type decides: a String is JSON,
+    // but a String passed as an Object becomes a JSON string.
     private static Map<String, Object> asBrokerSees(Class<?> declared, Object variables) {
         ArgumentUtil.ensureNotNull("variables", variables);
         String json = declared == String.class ? (String) variables
