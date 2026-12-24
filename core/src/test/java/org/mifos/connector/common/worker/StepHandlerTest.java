@@ -1,16 +1,15 @@
 package org.mifos.connector.common.worker;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mifos.connector.common.worker.StepHandler.moneyStep;
 import static org.mifos.connector.common.worker.StepHandler.step;
-import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.withSettings;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -19,13 +18,10 @@ import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.camunda.zeebe.client.api.ZeebeFuture;
-import io.camunda.zeebe.client.api.command.ClientStatusException;
 import io.camunda.zeebe.client.api.command.CompleteJobCommandStep1;
-import io.camunda.zeebe.client.api.command.FailJobCommandStep1;
-import io.camunda.zeebe.client.api.command.FailJobCommandStep1.FailJobCommandStep2;
 import io.camunda.zeebe.client.api.response.ActivatedJob;
-import io.camunda.zeebe.client.api.worker.JobClient;
-import io.camunda.zeebe.client.impl.ZeebeObjectMapper;
+import io.camunda.zeebe.client.api.response.CompleteJobResponse;
+import io.grpc.Status;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
@@ -36,7 +32,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.mifos.connector.common.worker.WorkerHarness.Outcome;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -50,31 +49,19 @@ class StepHandlerTest {
     private static final Map<String, Object> REFUSED = Map.of("transferPrepareFailed", true, "errorCode", "51", "errorInformation",
             "no funds", "errorPayload", "{}");
 
-    // new mocks for every job that is run
-    private JobClient client;
-    private ActivatedJob job;
-    private CompleteJobCommandStep1 complete;
-    private FailJobCommandStep2 fail;
-    private ZeebeFuture<?> sent;
+    private final WorkerHarness zeebe = new WorkerHarness();
 
-    private void newJob(int retries) {
-        client = mock(JobClient.class);
-        job = mock(ActivatedJob.class);
-        sent = mock(ZeebeFuture.class);
-        complete = mock(CompleteJobCommandStep1.class, RETURNS_SELF);
-        // one mock for both steps of the fail command: retries() turns the first into the second
-        fail = mock(FailJobCommandStep2.class, withSettings().extraInterfaces(FailJobCommandStep1.class).defaultAnswer(RETURNS_SELF));
-        when(job.getRetries()).thenReturn(retries);
-        when(job.getVariablesAsMap()).thenReturn(JOB_VARIABLES);
-        when(client.newCompleteCommand(job)).thenReturn(complete);
-        when(client.newFailCommand(job)).thenReturn((FailJobCommandStep1) fail);
-        when(complete.send()).thenAnswer(call -> sent);
-        when(fail.send()).thenAnswer(call -> sent);
+    private Outcome run(StepHandler handler, int retries) {
+        zeebe.client().newWorker().jobType("transfer").handler(handler).open();
+        return zeebe.run("transfer", JOB_VARIABLES, retries, 1);
     }
 
-    private void run(StepHandler handler, int retries) throws Exception {
-        newJob(retries);
-        handler.handle(client, job);
+    private static Outcome completed(Map<String, Object> variables) {
+        return new Outcome(variables, null, null, null);
+    }
+
+    private static Outcome failed(int retriesLeft, int backoffSeconds, String message) {
+        return new Outcome(null, retriesLeft, Duration.ofSeconds(backoffSeconds), message);
     }
 
     private static Step throwing(Throwable failure) {
@@ -90,174 +77,134 @@ class StepHandlerTest {
         return new TransactionFailedException("51", "no funds").with("errorPayload", "{}");
     }
 
-    private void completedWith(Map<String, Object> variables) {
-        verify(client).newCompleteCommand(job);
-        verify(complete).variables(variables);
-        verify(complete).send();
-        verify(client, never()).newFailCommand(job);
-    }
+    @Test
+    void aStepThatWorksCompletesWithItsVariables() {
+        assertThat(run(step(variables -> Map.of("a", 1), FAILED), 3)).isEqualTo(completed(Map.of("a", 1)));
 
-    private void failedWith(int retries) {
-        verify((FailJobCommandStep1) fail).retries(retries);
-        verify(fail).send();
-        verify(client, never()).newCompleteCommand(job);
+        verify(zeebe.client(), never()).newFailCommand(any(ActivatedJob.class));
     }
 
     @Test
-    void aStepThatWorksCompletesWithItsVariables() throws Exception {
-        run(step(variables -> Map.of("a", 1), FAILED), 3);
-
-        completedWith(Map.of("a", 1));
-    }
-
-    @Test
-    void aRefusalCompletesWithTheFailureVariables() throws Exception {
+    void aRefusalCompletesWithTheFailureVariables() {
         for (StepHandler handler : List.of(step(throwing(refusal()), FAILED), moneyStep(throwing(refusal()), FAILED))) {
-            run(handler, 3);
-
-            completedWith(REFUSED);
+            assertThat(run(handler, 3)).isEqualTo(completed(REFUSED));
         }
     }
 
     @Test
-    void ifFailedHasTheLastWord() throws Exception {
-        run(step(throwing(refusal()), variables -> {
+    void ifFailedHasTheLastWord() {
+        StepHandler handler = step(throwing(refusal()), variables -> {
             assertThat(variables).containsEntry("transactionId", "t1").containsEntry("errorCode", "51");
             return Map.of("errorInformation", "{json}");
-        }), 3);
+        });
 
-        completedWith(Map.of("errorCode", "51", "errorInformation", "{json}", "errorPayload", "{}"));
+        assertThat(run(handler, 3)).isEqualTo(completed(Map.of("errorCode", "51", "errorInformation", "{json}", "errorPayload", "{}")));
     }
 
     @Test
-    void anythingElseIsRetried() throws Exception {
-        for (Throwable failure : List.of(new IOException("broken"), new IllegalStateException("odd"),
-                new HttpServerErrorException(HttpStatus.BAD_GATEWAY), new NoClassDefFoundError("a/Missing"))) {
+    void anythingElseIsRetried() {
+        Map<Throwable, String> expected = Map.of(new IOException("broken"), "IOException", new IllegalStateException("odd"),
+                "IllegalStateException", new TryAgainException("T1 is still being processed"), "T1 is still being processed",
+                new HttpServerErrorException(HttpStatus.BAD_GATEWAY), "HTTP 502", new NoClassDefFoundError("a/Missing"),
+                "NoClassDefFoundError");
+
+        expected.forEach((failure, text) -> {
             for (StepHandler handler : List.of(step(throwing(failure), FAILED), moneyStep(throwing(failure), FAILED))) {
-                run(handler, 3);
-                failedWith(2);
-                verify(fail).retryBackoff(Duration.ofSeconds(10));
-
-                run(handler, 2);
-                failedWith(1);
-                verify(fail).retryBackoff(Duration.ofSeconds(60));
+                assertThat(run(handler, 3)).isEqualTo(failed(2, 10, text));
+                assertThat(run(handler, 2)).isEqualTo(failed(1, 60, text));
             }
-        }
+        });
+        verify(zeebe.client(), never()).newCompleteCommand(any(ActivatedJob.class));
     }
 
     @Test
-    void theLastTryOfAPlainStepFailsTheTransaction() throws Exception {
+    void theLastTryOfAPlainStepFailsTheTransaction() {
         for (Throwable failure : List.of(new IOException("broken"), new NoClassDefFoundError("a/Missing"))) {
-            run(step(throwing(failure), FAILED), 1);
-
-            completedWith(Map.of("transferPrepareFailed", true, "errorInformation", failure.getClass().getSimpleName()));
+            assertThat(run(step(throwing(failure), FAILED), 1))
+                    .isEqualTo(completed(Map.of("transferPrepareFailed", true, "errorInformation", failure.getClass().getSimpleName())));
         }
     }
 
     @Test
-    void retriesZeroMeansOneTry() throws Exception {
-        run(step(throwing(new IOException("broken")), FAILED), 0);
-        completedWith(Map.of("transferPrepareFailed", true, "errorInformation", "IOException"));
-
-        run(moneyStep(throwing(new IOException("broken")), FAILED), 0);
-        failedWith(0);
+    void retriesZeroMeansOneTry() {
+        assertThat(run(step(throwing(new IOException("broken")), FAILED), 0))
+                .isEqualTo(completed(Map.of("transferPrepareFailed", true, "errorInformation", "IOException")));
+        assertThat(run(moneyStep(throwing(new IOException("broken")), FAILED), 0)).isEqualTo(failed(0, 10, "IOException"));
     }
 
     @Test
-    void theLastTryOfAMoneyStepStopsForAPerson() throws Exception {
+    void theLastTryOfAMoneyStepStopsForAPerson() {
         AtomicBoolean announced = new AtomicBoolean();
-        run(moneyStep(throwing(new IOException("broken")), variables -> {
+        StepHandler handler = moneyStep(throwing(new IOException("broken")), variables -> {
             announced.set(true);
             return Map.of();
-        }), 1);
+        });
 
-        failedWith(0);
+        assertThat(run(handler, 1)).isEqualTo(failed(0, 10, "IOException"));
         assertThat(announced).isFalse();
     }
 
     @Test
-    void aRefusalOnTheLastTryOfAMoneyStepFailsTheTransaction() throws Exception {
-        run(moneyStep(throwing(refusal()), FAILED), 1);
-
-        completedWith(REFUSED);
+    void aRefusalOnTheLastTryOfAMoneyStepFailsTheTransaction() {
+        assertThat(run(moneyStep(throwing(refusal()), FAILED), 1)).isEqualTo(completed(REFUSED));
     }
 
     @Test
-    void withoutAFailureBranchEveryFailureStops() throws Exception {
+    void withoutAFailureBranchEveryFailureStops() {
         for (StepHandler handler : List.of(step(throwing(refusal()), null), moneyStep(throwing(refusal()), null))) {
-            run(handler, 3);
-
-            failedWith(0);
+            assertThat(run(handler, 3)).isEqualTo(failed(0, 10, "Refused with error code 51"));
         }
         Step broken = throwing(new IOException("broken"));
         for (StepHandler handler : List.of(step(broken, null), moneyStep(broken, null))) {
-            run(handler, 3);
-            failedWith(2);
-            verify(fail).errorMessage("IOException");
-
-            run(handler, 1);
-            failedWith(0);
-            verify(fail).errorMessage("IOException");
+            assertThat(run(handler, 3)).isEqualTo(failed(2, 10, "IOException"));
+            assertThat(run(handler, 1)).isEqualTo(failed(0, 10, "IOException"));
         }
     }
 
     @Test
-    void cannotRetryStopsAtOnce() throws Exception {
+    void cannotRetryStopsAtOnce() {
         Step missing = throwing(new CannotRetryException("Missing setting"));
         for (StepHandler handler : List.of(step(missing, FAILED), moneyStep(missing, FAILED))) {
-            run(handler, 3);
-
-            failedWith(0);
-            verify(fail).errorMessage("Missing setting");
+            assertThat(run(handler, 3)).isEqualTo(failed(0, 10, "Missing setting"));
         }
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void aFailedCompleteCommandIsNeverATransactionFailure() {
-        ClientStatusException broken = mock(ClientStatusException.class);
-        newJob(1);
-        when(sent.join()).thenThrow(broken);
+        CompleteJobCommandStep1 complete = mock(CompleteJobCommandStep1.class, RETURNS_SELF);
+        ZeebeFuture<CompleteJobResponse> sent = mock(ZeebeFuture.class);
+        when(complete.send()).thenReturn(sent);
+        when(sent.join()).thenThrow(Status.UNAVAILABLE.withDescription("broker gone").asRuntimeException());
+        doReturn(complete).when(zeebe.client()).newCompleteCommand(any(ActivatedJob.class));
         AtomicBoolean announced = new AtomicBoolean();
         StepHandler handler = step(variables -> Map.of("a", 1), variables -> {
             announced.set(true);
             return Map.of();
         });
 
-        assertThatThrownBy(() -> handler.handle(client, job)).isSameAs(broken);
+        Outcome outcome = run(handler, 1);
 
-        verify(client, never()).newFailCommand(job);
+        // the handler let the error out, so the Zeebe client failed the job: no backoff, the stack trace as the text
+        assertThat(outcome.backoff()).isZero();
+        assertThat(outcome.message()).contains("broker gone");
+        verify(zeebe.client(), never()).newFailCommand(any(ActivatedJob.class));
         assertThat(announced).isFalse();
     }
 
     @Test
-    void aResultThatCannotBeWrittenFailsTheJob() throws Exception {
+    void aResultThatCannotBeWrittenFailsTheJob() {
         String number = "27710101999";
         Map<String, Object> result = Map.of("msisdn", number, "at", LocalDateTime.of(2026, 12, 24, 0, 0));
-        ZeebeObjectMapper zeebe = new ZeebeObjectMapper();
-        assertThatThrownBy(() -> zeebe.toJson(result)).hasMessageContaining(number); // or the test proves nothing
-        newJob(3);
-        // the real command writes the variables to JSON as soon as they are set
-        when(complete.variables(anyMap())).thenAnswer(call -> {
-            zeebe.toJson(call.getArgument(0));
-            return complete;
-        });
 
-        List<ILoggingEvent> loud = loudLinesOf(() -> step(variables -> result, FAILED).handle(client, job));
+        List<ILoggingEvent> loud = loudLinesOf(
+                () -> assertThat(run(step(variables -> result, FAILED), 3)).isEqualTo(failed(2, 10, "InternalClientException")));
 
-        verify((FailJobCommandStep1) fail).retries(2);
-        verify(fail).errorMessage("InternalClientException");
-        verify(fail).send();
-        verify(complete, never()).send();
         assertThat(loud).hasSize(1).allSatisfy(event -> assertNamesNoCustomer(event, number));
     }
 
-    private interface Action {
-
-        void run() throws Exception;
-    }
-
     /** The log lines of level WARN or above that the action writes. */
-    private static List<ILoggingEvent> loudLinesOf(Action action) throws Exception {
+    private static List<ILoggingEvent> loudLinesOf(Runnable action) {
         ListAppender<ILoggingEvent> log = new ListAppender<>();
         log.start();
         Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
@@ -276,21 +223,28 @@ class StepHandlerTest {
     }
 
     @Test
-    void aFailureThatCannotBeAnnouncedIsRetried() throws Exception {
+    void aFailureThatCannotBeAnnouncedIsRetried() {
         StepHandler handler = step(throwing(refusal()), variables -> {
             throw new IllegalStateException("publish failed");
         });
 
-        run(handler, 3);
-        failedWith(2);
-        verify(fail).retryBackoff(Duration.ofSeconds(10));
-
-        run(handler, 1);
-        failedWith(0);
+        assertThat(run(handler, 3)).isEqualTo(failed(2, 10, "IllegalStateException"));
+        assertThat(run(handler, 1)).isEqualTo(failed(0, 10, "IllegalStateException"));
     }
 
     @Test
-    void theIncidentNamesNoCustomer() throws Exception {
+    void aRepeatedPayeeIsNotNamed() {
+        String number = "27710101999";
+        Step payees = variables -> Stream.of(number, number).collect(Collectors.toMap(payee -> payee, payee -> (Object) payee));
+
+        List<ILoggingEvent> loud = loudLinesOf(
+                () -> assertThat(run(moneyStep(payees, FAILED), 1)).isEqualTo(failed(0, 10, "IllegalStateException")));
+
+        assertThat(loud).hasSize(1).allSatisfy(event -> assertNamesNoCustomer(event, number));
+    }
+
+    @Test
+    void theIncidentNamesNoCustomer() {
         String number = "27710101999";
         Exception noAnswer = new ResourceAccessException("I/O error on GET request for \"http://x/parties/MSISDN/" + number + "\"",
                 new ConnectException("Connection refused"));
@@ -315,17 +269,11 @@ class StepHandlerTest {
         Map<Exception, String> expected = Map.of(noAnswer, "No answer: ConnectException", serverError, "HTTP 500", badJson,
                 "Unreadable JSON", wrapped, "RuntimeException", notANumber, "NumberFormatException");
 
-        List<ILoggingEvent> loud = loudLinesOf(() -> {
-            for (Map.Entry<Exception, String> entry : expected.entrySet()) {
-                assertThat(entry.getKey().getMessage()).contains(number); // or the test proves nothing
-
-                run(moneyStep(throwing(entry.getKey()), FAILED), 1);
-                verify(fail).errorMessage(entry.getValue());
-
-                run(step(throwing(entry.getKey()), FAILED), 1);
-                verify(complete).variables(Map.of("transferPrepareFailed", true, "errorInformation", entry.getValue()));
-            }
-        });
+        List<ILoggingEvent> loud = loudLinesOf(() -> expected.forEach((failure, text) -> {
+            assertThat(run(moneyStep(throwing(failure), FAILED), 1)).isEqualTo(failed(0, 10, text));
+            assertThat(run(step(throwing(failure), FAILED), 1))
+                    .isEqualTo(completed(Map.of("transferPrepareFailed", true, "errorInformation", text)));
+        }));
 
         assertThat(loud).hasSize(10).allSatisfy(event -> assertNamesNoCustomer(event, number));
     }

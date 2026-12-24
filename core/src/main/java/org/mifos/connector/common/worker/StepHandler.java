@@ -97,9 +97,8 @@ public final class StepHandler implements JobHandler {
 
     /**
      * The text for the incident and the log. Any exception's message can name a customer, so only the messages of the
-     * exceptions we throw on purpose are used: CannotRetryException, TransactionFailedException and
-     * IllegalStateException. A step that wants its own text in the incident throws IllegalStateException with a message
-     * that names no customer.
+     * exceptions we throw on purpose are used: CannotRetryException, TransactionFailedException and TryAgainException.
+     * A step that wants its own text in the incident throws one of these, with a message that names no customer.
      */
     static String describe(Throwable failure) {
         if (failure instanceof RestClientResponseException response) {
@@ -112,7 +111,7 @@ public final class StepHandler implements JobHandler {
             return "Unreadable JSON";
         }
         boolean ours = failure instanceof CannotRetryException || failure instanceof TransactionFailedException
-                || failure instanceof IllegalStateException;
+                || failure instanceof TryAgainException;
         return ours && failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName();
     }
 }

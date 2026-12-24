@@ -131,10 +131,13 @@ zeebeClient.newWorker().jobType("block-funds")
         .name("block-funds").maxJobsActive(workerMaxJobs).open();
 ```
 
-Incidents and logs show the message of a `CannotRetryException`, a `TransactionFailedException` or an
-`IllegalStateException`. For any other exception they show only its class name, or a short text for HTTP and JSON errors,
-because such a message can name a customer. A step that wants its own text in the incident throws `IllegalStateException`
-with a message that names no customer.
+On a second try, a "no" can be caused by the first try, for example "insufficient balance" because our own hold already
+took the money. So a money step looks up its first request before it throws `TransactionFailedException`.
+
+Incidents and logs show the message of a `CannotRetryException` or a `TryAgainException`, and the `errorCode` of a
+`TransactionFailedException`. None of these may name a customer. For any other exception they show only its class name, or
+a short text for HTTP and JSON errors, because its message can name a customer. A step that wants to be tried again and
+show its own text throws `TryAgainException`.
 
 To change the number of tries, set `retries` on the task in the BPMN.
 
