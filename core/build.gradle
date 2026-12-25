@@ -205,7 +205,17 @@ tasks.withType(JavaCompile) {
 // JUnit 4 runner and silently skips every JUnit 5 test.
 tasks.named('test') {
     useJUnitPlatform()
+    filter { excludeTestsMatching '*StartsWithoutCamelTest' }
 }
+
+// A service may leave Camel out: run that start-up test with the Camel jars off the classpath.
+tasks.register('noCamelTest', Test) {
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath.filter { !it.name.startsWith('camel-') }
+    useJUnitPlatform()
+    filter { includeTestsMatching '*StartsWithoutCamelTest' }
+}
+check.dependsOn noCamelTest
 
 // core is a library, not an executable Spring Boot app.
 // The plain jar is what downstream connectors consume; bootJar produces a
